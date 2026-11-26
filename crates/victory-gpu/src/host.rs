@@ -1995,6 +1995,8 @@ fn trim_spare_chunks() {
 /// Pooled transient upload buffers (`HostList::upload_cpu` / `upload`), reused
 /// across list resets to avoid per-frame `CreateCommittedResource` calls.
 static UPLOAD_SPARE: Mutex<Vec<(Chunk, u64)>> = Mutex::new(Vec::new());
+/// Same for write-back shared upload buffers used when `VICTORY_CARD_STEPS >= 2`.
+static SHARED_UPLOAD_SPARE: Mutex<Vec<(Chunk, u64)>> = Mutex::new(Vec::new());
 
 fn upload_pool_cap() -> u64 {
     if crate::residency::limited_host_ram() {
@@ -2004,7 +2006,11 @@ fn upload_pool_cap() -> u64 {
     }
 }
 
-fn take_upload_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+fn take_from_spare(
+    pool: &Mutex<Vec<(Chunk, u64)>>,
+    size: u64,
+    make: impl FnOnce(u64) -> Option<(ID3D12Resource, *mut u8)>,
+) -> Option<(Chunk, u64)> {
     const MAX_POOLED: u64 = 8 << 20;
     let alloc = if size <= MAX_POOLED {
         size.max(4096).next_power_of_two()
@@ -2012,7 +2018,7 @@ fn take_upload_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
         size
     };
     if alloc <= MAX_POOLED {
-        let mut spare = UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = spare
             .iter()
             .enumerate()
@@ -2023,7 +2029,7 @@ fn take_upload_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
             return Some(spare.swap_remove(i));
         }
     }
-    let (buffer, data) = host.upload_buffer(alloc)?;
+    let (buffer, data) = make(alloc)?;
     Some((
         Chunk {
             buffer,
@@ -2033,7 +2039,7 @@ fn take_upload_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
     ))
 }
 
-fn give_upload_chunks(chunks: Vec<(Chunk, u64)>) {
+fn give_to_spare(pool: &Mutex<Vec<(Chunk, u64)>>, chunks: Vec<(Chunk, u64)>) {
     const MAX_POOLED: u64 = 8 << 20;
     if chunks.is_empty() || crate::residency::critical_commit() {
         return;
@@ -2048,7 +2054,7 @@ fn give_upload_chunks(chunks: Vec<(Chunk, u64)>) {
     };
     let mut freed = Vec::new();
     {
-        let mut spare = UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         let mut total: u64 = spare.iter().map(|(_, s)| *s).sum();
         for (chunk, size) in chunks {
             if size <= MAX_POOLED && total + size <= cap && references(&chunk.buffer) == 1 {
@@ -2062,9 +2068,27 @@ fn give_upload_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+fn take_upload_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    take_from_spare(&UPLOAD_SPARE, size, |alloc| host.upload_buffer(alloc))
+}
+
+fn give_upload_chunks(chunks: Vec<(Chunk, u64)>) {
+    give_to_spare(&UPLOAD_SPARE, chunks);
+}
+
+fn take_shared_upload_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    take_from_spare(&SHARED_UPLOAD_SPARE, size, |alloc| host.shared_buffer(alloc))
+}
+
+fn give_shared_upload_chunks(chunks: Vec<(Chunk, u64)>) {
+    give_to_spare(&SHARED_UPLOAD_SPARE, chunks);
+}
+
 fn trim_upload_pool() {
     let freed = std::mem::take(&mut *UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner()));
     drop(freed);
+    let freed_shared = std::mem::take(&mut *SHARED_UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(freed_shared);
 }
 
 /// Records allocation failure and frees idle pooled buffers before retrying once.
@@ -2356,6 +2380,8 @@ struct Deferred {
     plane_uploads: Vec<(Chunk, u64)>,
     /// Pooled transient upload buffers kept through this list's fence.
     pooled_uploads: Vec<(Chunk, u64)>,
+    /// Pooled write-back upload buffers kept when `VICTORY_CARD_STEPS >= 2`.
+    pooled_shared_uploads: Vec<(Chunk, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2422,6 +2448,7 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_upload_chunks(std::mem::take(&mut self.pooled_uploads));
+        give_shared_upload_chunks(std::mem::take(&mut self.pooled_shared_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -7073,15 +7100,14 @@ impl HostList {
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] at stage 2+ the card may be the one that fills it.
         if card_steps::stage() > 1 {
-            let (buffer, data) = host.shared_buffer(size)?;
-            name(&buffer, || format!("list upload {size:#x}"));
-            self.deferred().hold_upload(buffer.clone(), size);
-            return Some((buffer, data));
+            let (chunk, alloc) = take_shared_upload_chunk(host, size)?;
+            name(&chunk.buffer, || format!("list upload {size:#x}"));
+            let out = (chunk.buffer.clone(), chunk.data as *mut u8);
+            self.deferred().pooled_shared_uploads.push((chunk, alloc));
+            return Some(out);
         }
         self.upload_cpu(host, size)
     }
@@ -8969,6 +8995,15 @@ impl Meter {
                 "submit breakdown per frame: card_steps {:.1} ms, ask_once {:.1} ms, steps {:.1} ms, snapshots {:.1} ms, card_before {:.1} ms, heaps_wait {:.1} ms",
                 phases[0], phases[1], phases[2], phases[3], phases[4], phases[5]
             );
+            if let Some([budget, used, s_budget, s_used]) = host().and_then(|h| h.video_memory()) {
+                tracing::info!(
+                    "video memory: card {} / {} MB, shared PC-GPU {} / {} MB",
+                    used >> 20,
+                    budget >> 20,
+                    s_used >> 20,
+                    s_budget >> 20,
+                );
+            }
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

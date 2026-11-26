@@ -609,6 +609,17 @@ impl SentRuns {
     }
 }
 
+/// Coalesce a copy's raw dirty ranges and update its relay send history.
+fn finalize_card_dirty(shadow: &Arc<Shadow>, raw: Vec<(usize, usize)>, sent_as: u64, fetched: u64, with_relay: bool) -> (Arc<Shadow>, Vec<(usize, usize)>) {
+    let ranges = joined(raw);
+    if with_relay && let Some(card) = &shadow.card {
+        let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.forget(fetched);
+        sent.note_joined(sent_as, ranges.clone());
+    }
+    (shadow.clone(), ranges)
+}
+
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order and joined where
 /// they touch. The ranges are taken: the caller copies them to the card's
@@ -621,34 +632,55 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
-        let Some(shadow) = weak.upgrade() else {
-            return false;
-        };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
+    let mut raw_copies = Vec::new();
+    let mut total_ranges = 0usize;
+    {
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.retain(|weak| {
+            let Some(shadow) = weak.upgrade() else {
+                return false;
+            };
+            if let Some(card) = shadow.card.as_ref().filter(|c| c.touched.swap(false, Ordering::AcqRel)) {
+                let ranges = std::mem::take(&mut *card.dirty.lock().unwrap_or_else(|e| e.into_inner()));
+                if !ranges.is_empty() {
+                    total_ranges += ranges.len();
+                    raw_copies.push((shadow, ranges));
                 }
-                ranges
+            }
+            true
+        });
+    }
+    if raw_copies.is_empty() {
+        return Vec::new();
+    }
+    let with_relay = relay();
+    let fetched = if with_relay { RELAY_FETCHED.load(Ordering::Acquire) } else { 0 };
+    if raw_copies.len() < 2 || total_ranges < 4096 || wide_saturated() {
+        return raw_copies
+            .into_iter()
+            .filter_map(|(shadow, raw)| {
+                let pair = finalize_card_dirty(&shadow, raw, sent_as, fetched, with_relay);
+                (!pair.1.is_empty()).then_some(pair)
             })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
-            out.push((shadow, ranges));
-        }
-        true
+            .collect();
+    }
+    let items: Arc<Vec<Mutex<(Arc<Shadow>, Vec<(usize, usize)>)>>> =
+        Arc::new(raw_copies.into_iter().map(Mutex::new).collect());
+    let shared = items.clone();
+    wide_each(items.len(), move |i| {
+        let mut slot = shared[i].lock().unwrap_or_else(|e| e.into_inner());
+        let raw = std::mem::take(&mut slot.1);
+        let (_, ranges) = finalize_card_dirty(&slot.0, raw, sent_as, fetched, with_relay);
+        slot.1 = ranges;
     });
-    out
+    items
+        .iter()
+        .filter_map(|m| {
+            let mut slot = m.lock().unwrap_or_else(|e| e.into_inner());
+            let ranges = std::mem::take(&mut slot.1);
+            (!ranges.is_empty()).then(|| (slot.0.clone(), ranges))
+        })
+        .collect()
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -714,7 +746,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 1 << 20 {
+    if bytes > 256 << 10 && !wide_saturated() {
         wide(copy_jobs(copies));
         return;
     }
@@ -750,9 +782,9 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    // (The sort that finds what is in order already: they come as a few
-    // stretches of tens of thousands in order, put behind one another.)
-    ranges.sort();
+    // Unstable sort handles partially ordered dirty stretches in O(N) without
+    // allocating a multi-megabyte temporary merge buffer.
+    ranges.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (from, to) in ranges {
         match out.last_mut() {
@@ -2167,24 +2199,32 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
     runs
 }
 
-/// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
-/// 12 MB this way and finds 80,000 runs.
-fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+/// [`dword_runs`] with no gap, reusing caller storage `runs` on the AVX2 fast path.
+fn word_runs_into(at: usize, title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
     #[cfg(target_arch = "x86_64")]
     if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_avx2(title, held) };
+        unsafe { word_runs_avx2_into(title, held, runs) };
+        return;
     }
-    dword_runs(at, title, held, 0)
+    *runs = dword_runs(at, title, held, 0);
+}
+
+/// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
+/// 12 MB this way and finds 80,000 runs.
+fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    word_runs_into(at, title, held, &mut runs);
+    runs
 }
 
 /// # Safety
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_avx2_into(title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    runs.clear();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
@@ -2220,7 +2260,6 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
         }
         i += 4;
     }
-    runs
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -4077,9 +4116,12 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        // Batch kernel reads in up to 256 KiB aligned chunks (4x fewer syscalls
+        // than per-64 KiB page) and reuse per-thread scratch buffers.
+        const CHUNK: usize = 256 << 10;
         thread_local! {
-            /// A page of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>, Vec<(usize, usize)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -4089,12 +4131,15 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
-        TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+        let check_kept = keeps();
+        let check_upcheck = crate::host::upcheck::on();
+        SCRATCH.with_borrow_mut(|(title_buf, runs_buf, dirty_buf)| {
+            title_buf.resize(CHUNK, 0);
+            dirty_buf.clear();
             let mut at = from;
             while at < to {
-                let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
+                let n = (CHUNK - at % CHUNK).min(to - at);
+                let title = &mut title_buf[..n];
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
                 // SAFETY: inside the mapping of the copy's CPU side, which
@@ -4102,24 +4147,41 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                let was = check_upcheck.then(|| held.to_vec());
+                if whole {
+                    runs_buf.clear();
+                    runs_buf.push((0, n));
+                } else {
+                    word_runs_into(at, title, held, runs_buf);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                let base = at - start;
+                let mut changed_bytes = 0u64;
+                for &(a, len) in runs_buf.iter() {
+                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    changed_bytes += len as u64;
+                    let abs_from = base + a;
+                    let abs_to = abs_from + len;
+                    if check_kept {
+                        self.changed(abs_from, abs_to);
+                    }
+                    match dirty_buf.last_mut() {
+                        Some(last) if abs_from == last.1 => last.1 = abs_to,
+                        _ => dirty_buf.push((abs_from, abs_to)),
+                    }
+                }
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                    crate::host::upcheck::note(self.id, base, &was, held);
                 }
                 SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
+                if runs_buf.is_empty() {
                     SEND[1].fetch_add(n as u64, Ordering::Relaxed);
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                SEND[2].fetch_add(changed_bytes, Ordering::Relaxed);
+                SEND[3].fetch_add(runs_buf.len() as u64, Ordering::Relaxed);
                 at += n;
             }
+            // Acquire card.dirty once per range instead of once per page.
+            self.card_changed_runs(dirty_buf.drain(..));
         });
         to - from
     }
